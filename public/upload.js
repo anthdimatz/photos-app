@@ -217,7 +217,16 @@ function toJpeg(source, w, h, quality) {
   );
 }
 
-async function render(item) {
+// Phones have little memory for each page, and a 48-megapixel photo needs about
+// 200 MB while it's open, so phones open one photo at a time.
+let lastRender = Promise.resolve();
+function render(item) {
+  if (matchMedia("(pointer: fine)").matches) return withTimeout(renderNow(item), 180_000);
+  const run = lastRender.then(() => withTimeout(renderNow(item), 180_000));
+  lastRender = run.catch(() => {});
+  return run;
+}
+async function renderNow(item) {
   const img = await decode(item.file);
   try {
     const s = Math.min(1, FULL_SIZE / Math.max(img.w, img.h));
@@ -233,10 +242,27 @@ async function render(item) {
   }
 }
 
+// A phone can leave a request hanging forever after a weak signal or an app
+// switch. This gives up after a while so the upload can try again.
+export async function fetchWithTimeout(url, ms, options) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), ms);
+  try {
+    const res = await fetch(url, { ...options, signal: ctl.signal });
+    const body = await res.arrayBuffer(); // the reply can stall too
+    return new Response(body.byteLength ? body : null, { status: res.status, headers: res.headers });
+  } catch (err) {
+    if (ctl.signal.aborted) throw new Error("The connection stopped responding. Check your signal and try again.");
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function put(url, blob) {
   for (let attempt = 0; attempt < 4; attempt++) {
     try {
-      const res = await fetch(url, { method: "PUT", body: blob, headers: { "content-type": "image/jpeg" } });
+      const res = await fetchWithTimeout(url, 60_000, { method: "PUT", body: blob, headers: { "content-type": "image/jpeg" } });
       if (res.ok) return;
       if (res.status === 401) throw new Error("Your sign-in expired. Sign in again, then run the same upload to add the rest.");
       if (res.status === 413) throw new Error("A photo was too large to upload.");
@@ -345,7 +371,7 @@ export async function uploadPhotos(files, { existing, api, onProgress, signal })
         }
         seen.add(item.id);
         // Resize first, then push: `queue` is swapped out whenever a batch is sent.
-        const ready = await withTimeout(render(item), 180_000);
+        const ready = await render(item);
         queue.push(ready);
         if (queue.length >= batchSize) await flush();
       } catch (err) {

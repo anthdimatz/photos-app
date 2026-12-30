@@ -1,6 +1,6 @@
 import { Player } from "./player.js";
 import { buildMemories, surpriseMemory, memoryFromSelection, pickPhotos } from "./memories.js";
-import { uploadPhotos, filesFromDrop, scanFiles } from "./upload.js";
+import { uploadPhotos, filesFromDrop, scanFiles, fetchWithTimeout } from "./upload.js";
 import { loadCities, citiesReady, placeAt, describe, findTrips } from "./places.js";
 import { withCaptureDate } from "./exif.js";
 import { makeZip } from "./zip.js";
@@ -64,7 +64,7 @@ const isDesktop = () => matchMedia("(pointer: fine)").matches;
 
 class AuthError extends Error {}
 async function api(path, { method = "GET", body } = {}) {
-  const res = await fetch("/api/" + path, {
+  const res = await fetchWithTimeout("/api/" + path, 45_000, {
     method,
     credentials: "same-origin",
     headers: body ? { "content-type": "application/json" } : {},
@@ -197,7 +197,9 @@ function measureStorage(fullBytes) {
       localStorage.setItem(CACHE_KEY, JSON.stringify(c));
     }
     if (S.view === "library" && S.photos.length) $("viewSub").textContent = `${plural(S.photos.length, "photo")}, ${fmtBytes(S.bytes)} of ${fmtBytes(S.limit)} free storage used`;
-  })().catch(() => {});
+  })()
+    .catch(() => {})
+    .finally(() => (S.measuring = null)); // if it failed, the next upload measures again
   return S.measuring;
 }
 
@@ -1467,8 +1469,12 @@ document.addEventListener("keydown", (e) => {
 for (const id of ["fileInput", "folderInput"]) {
   $(id).addEventListener("change", (e) => {
     const files = [...e.target.files];
-    e.target.value = "";
     if (files.length) startUpload(files);
+  });
+  // Cleared just before the next pick, not right after this one: a phone may
+  // hand over temporary copies that need to stay available during the upload.
+  $(id).addEventListener("click", (e) => {
+    if (!uploading) e.target.value = "";
   });
 }
 
@@ -1545,11 +1551,21 @@ async function startUpload(files) {
     return;
   }
   uploading = new AbortController();
-  let wake = null;
-  try {
-    wake = await navigator.wakeLock?.request("screen");
-  } catch {}
   showUploadModal("Adding photos", "Getting started…");
+  // Keeps the screen on. Never waited for: some phones don't answer this request.
+  // The phone drops it when you switch apps, so ask again on return.
+  let wake = null;
+  const keepAwake = () => {
+    if (document.hidden || !uploading) return;
+    try {
+      navigator.wakeLock?.request("screen").then(
+        (w) => (uploading ? (wake = w) : w.release().catch(() => {})),
+        () => {}
+      );
+    } catch {}
+  };
+  keepAwake();
+  document.addEventListener("visibilitychange", keepAwake);
   // Finish any library refresh first, so photos just uploaded are recognized.
   if (S.refreshing) {
     $("upText").textContent = "Updating your library…";
@@ -1557,7 +1573,8 @@ async function startUpload(files) {
   }
   if (!S.usageKnown) {
     $("upText").textContent = "Checking how much storage you've used…";
-    await (S.measuring || measureStorage(null));
+    if (S.measuring) await S.measuring;
+    if (!S.usageKnown) await measureStorage(null);
   }
   let stats;
   try {
@@ -1577,6 +1594,7 @@ async function startUpload(files) {
   } catch (err) {
     stats = { added: 0, duplicates: 0, videos: 0, other: 0, failed: 0, failedNames: [], lastError: err.message };
   }
+  document.removeEventListener("visibilitychange", keepAwake);
   wake?.release().catch(() => {});
   (stats.addedIds || []).forEach((id) => S.sessionIds.add(id));
   const newItems = stats.addedItems || [];
